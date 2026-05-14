@@ -1,8 +1,6 @@
-# Dependencies untuk sistem absensi wajah dengan YOLO
+# Dependencies untuk sistem absensi wajah dengan LBPH
 # Install dengan: pip install -r requirements.txt
 
 opencv-python
 mysql-connector-python
 requests
-ultralytics
-deepface
