@@ -1,29 +1,33 @@
 import cv2
-import mysql.connector
-import requests
+import numpy as np
 import json
+import requests
+import mysql.connector
+import torch
+from facenet_pytorch import MTCNN, InceptionResnetV1
+from PIL import Image
 
-# Load LBPH model
-recognizer = cv2.face.LBPHFaceRecognizer_create()
-recognizer.read('face_model.yml')
+with open('face_embeddings.json', 'r') as f:
+    embeddings_data = json.load(f)
 
-with open('label_names.json', 'r') as f:
-    label_names = json.load(f)
+for key in embeddings_data:
+    embeddings_data[key]['embedding'] = np.array(embeddings_data[key]['embedding'])
 
-# Pakai cascade yang sama persis dengan train_faces.py
-cascade1 = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-cascade2 = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_alt2.xml')
+mtcnn  = MTCNN(image_size=160, margin=20, min_face_size=40, keep_all=True)
+resnet = InceptionResnetV1(pretrained='vggface2').eval()
 
-def detect_wajah(gray):
-    for cascade in [cascade1, cascade2]:
-        for (sf, mn) in [(1.1, 5), (1.05, 3), (1.03, 2)]:
-            faces = cascade.detectMultiScale(gray, scaleFactor=sf, minNeighbors=mn)
-            if len(faces) > 0:
-                terbesar = max(faces, key=lambda f: f[2] * f[3])
-                return terbesar
-    return None
+def cari_kecocokan(embedding):
+    best_sim = -1
+    best_key = None
+    for key, data in embeddings_data.items():
+        sim = np.dot(embedding, data['embedding']) / (
+            np.linalg.norm(embedding) * np.linalg.norm(data['embedding'])
+        )
+        if sim > best_sim:
+            best_sim = sim
+            best_key = key
+    return best_key, best_sim
 
-# Koneksi MySQL
 ports = [3306, 3307]
 db = None
 for port in ports:
@@ -41,9 +45,11 @@ if db is None:
     print("Gagal konek MySQL")
     exit()
 
-cap = cv2.VideoCapture(0)
+cap         = cv2.VideoCapture(0)
 sudah_absen = set()
-url_api = "http://localhost:8080/api/attendance"
+url_api     = "http://localhost:8080/api/attendance"
+THRESHOLD   = 0.7
+frame_count = 0  # ← TAMBAHAN 1
 
 print("Sistem berjalan. Tekan ESC untuk keluar.")
 
@@ -52,44 +58,47 @@ while True:
     if not ret:
         continue
 
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    # Preprocessing sama persis seperti saat training
-    gray_eq = cv2.equalizeHist(gray)
+    frame_count += 1  # ← TAMBAHAN 2
 
-    hasil = detect_wajah(gray_eq)
+    if frame_count % 5 == 0:  # ← TAMBAHAN 3: proses setiap 5 frame
+        img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img_pil = Image.fromarray(img_rgb)
 
-    if hasil is not None:
-        x, y, w, h = hasil
-        # Crop hanya wajah, pakai gray yang sudah di-equalize
-        face = gray_eq[y:y+h, x:x+w]
-        face = cv2.resize(face, (150, 150))
+        boxes, _     = mtcnn.detect(img_pil)
+        faces_tensor = mtcnn(img_pil)
 
-        label_id, confidence = recognizer.predict(face)
+        if faces_tensor is not None and boxes is not None:
+            for i, face_tensor in enumerate(faces_tensor):
+                embedding = resnet(face_tensor.unsqueeze(0)).detach().numpy()[0]
+                embedding = embedding / np.linalg.norm(embedding)
 
-        if confidence < 80:
-            info = label_names[str(label_id)]
-            student_id = info['student_id']
-            nama = info['name']
-            warna = (0, 255, 0)
+                key, similarity = cari_kecocokan(embedding)
+                x1, y1, x2, y2 = [int(v) for v in boxes[i]]
 
-            if student_id not in sudah_absen:
-                print(f"Dikenali: {nama} (conf: {confidence:.1f})")
-                try:
-                    requests.post(url_api, data={
-                        'student_id': student_id,
-                        'status': 'HADIR'
-                    }, timeout=5)
-                    sudah_absen.add(student_id)
-                    print(f"{nama} berhasil absen")
-                except:
-                    print("Gagal kirim ke API")
-        else:
-            nama = "Unknown"
-            warna = (0, 0, 255)
+                if similarity >= THRESHOLD:
+                    data       = embeddings_data[key]
+                    student_id = data['student_id']
+                    nama       = data['name']
+                    warna      = (0, 255, 0)
 
-        cv2.rectangle(frame, (x, y), (x+w, y+h), warna, 2)
-        cv2.putText(frame, f"{nama} ({confidence:.0f})",
-                    (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, warna, 2)
+                    if student_id not in sudah_absen:
+                        print(f"Dikenali: {nama} (sim: {similarity:.3f})")
+                        try:
+                            requests.post(url_api, data={
+                                'student_id': student_id,
+                                'status':     'HADIR'
+                            }, timeout=5)
+                            sudah_absen.add(student_id)
+                            print(f"{nama} berhasil absen")
+                        except:
+                            print("Gagal kirim ke API")
+                else:
+                    nama  = "Unknown"
+                    warna = (0, 0, 255)
+
+                cv2.rectangle(frame, (x1, y1), (x2, y2), warna, 2)
+                cv2.putText(frame, f"{nama} ({similarity:.2f})",
+                            (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, warna, 2)
 
     cv2.imshow("AttendEase - Tekan ESC", frame)
     if cv2.waitKey(1) == 27:
